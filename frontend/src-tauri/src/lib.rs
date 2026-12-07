@@ -43,6 +43,7 @@ pub mod config;
 pub mod console_utils;
 pub mod database;
 pub mod doodle;
+pub mod integrations;
 pub mod notifications;
 pub mod ollama;
 pub mod onboarding;
@@ -730,6 +731,12 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            integrations::commands::webhook_get_settings,
+            integrations::commands::webhook_save_settings,
+            integrations::commands::webhook_send_test,
+            integrations::commands::webhook_list_deliveries,
+            integrations::commands::webhook_retry_delivery,
+            integrations::commands::webhook_skip_delivery,
             start_recording,
             stop_recording,
             is_recording,

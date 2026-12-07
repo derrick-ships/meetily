@@ -1,0 +1,51 @@
+{
+  "schema_version": 1,
+  "event": "meeting.completed",
+  "event_id": "91725443bbeaf345c96281360bb48d38",
+  "dry_run": false,
+  "sent_by": "meetily-fork/0.5.0",
+  "meeting": {
+    "id": "meeting-sample",
+    "title": "Energy tariffs video sync",
+    "started_at": "2026-12-07T14:59:46Z",
+    "ended_at": "2026-12-07T15:00:00Z",
+    "duration_seconds": 14,
+    "timezone": "America/Bogota"
+  },
+  "owner": {
+    "aliases": [
+      "Derrick",
+      "Serna",
+      "Derrick Serna"
+    ]
+  },
+  "privacy": {
+    "mode": "excerpts",
+    "segments_total": 3,
+    "segments_included": 3,
+    "truncated": false
+  },
+  "segments": [
+    {
+      "idx": 0,
+      "speaker": null,
+      "start": 0.0,
+      "end": 6.0,
+      "text": "Vanessa: Derrick, can you prepare the senator's energy tariffs video by Wednesday?"
+    },
+    {
+      "idx": 1,
+      "speaker": null,
+      "start": 6.0,
+      "end": 11.0,
+      "text": "Derrick: Yes. I'll also send Daniel the script tomorrow."
+    },
+    {
+      "idx": 2,
+      "speaker": null,
+      "start": 11.0,
+      "end": 14.0,
+      "text": "Vanessa: I'll handle publication."
+    }
+  ]
+}

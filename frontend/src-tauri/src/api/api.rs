@@ -995,6 +995,26 @@ pub async fn api_save_transcript<R: Runtime>(
                 "Successfully saved transcript and created meeting with id: {}",
                 meeting_id
             );
+            // Webhook integration: fire-and-forget; must never fail the save.
+            {
+                let segs: Vec<crate::integrations::privacy::Segment> = transcripts_to_save
+                    .iter()
+                    .enumerate()
+                    .map(|(i, t)| crate::integrations::privacy::Segment {
+                        idx: i,
+                        speaker: None,
+                        start: t.audio_start_time,
+                        end: t.audio_end_time,
+                        text: t.text.clone(),
+                    })
+                    .collect();
+                let pool_clone = pool.clone();
+                let mid = meeting_id.clone();
+                let title = meeting_title.clone();
+                tauri::async_runtime::spawn(async move {
+                    crate::integrations::on_transcript_saved(&pool_clone, &mid, &title, segs).await;
+                });
+            }
             Ok(serde_json::json!({
                 "status": "success",
                 "message": "Transcript saved successfully",
