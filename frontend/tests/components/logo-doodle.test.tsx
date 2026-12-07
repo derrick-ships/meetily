@@ -77,9 +77,12 @@ test('a new doodle path retries after an image failure', async () => {
   expect(renderer!.root.findByType('img').props.src).toStartWith('asset://localhost/tmp/new-doodle.png?d=');
 });
 
-test('expanded logo keeps its text even when a doodle is available', async () => {
+test('expanded logo keeps its bundled mark and text even when a doodle is available', async () => {
   await act(async () => { renderer = create(<Logo isCollapsed={false} doodlePath="/tmp/doodle.png" doodleDate="2026-11-09" />); });
-  expect(renderer!.root.findAllByType('img')).toHaveLength(0);
+  const imgs = renderer!.root.findAllByType('img');
+  expect(imgs).toHaveLength(1);
+  expect(imgs[0].props.src).toBe('/logo-collapsed.png');
+  expect(JSON.stringify(renderer!.toJSON())).not.toContain('asset://');
   expect(renderer!.root.findByType('button').props['aria-label']).toBe('About Meetily');
   expect(renderer!.root.findByType('button').findByType('span').children).toEqual(['Meetily']);
 });

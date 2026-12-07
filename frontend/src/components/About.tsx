@@ -53,7 +53,7 @@ export function About() {
             <div className="text-center">
                 <div className="mb-3">
                     <Image
-                        src="icon_128x128.png"
+                        src="/icon_128x128.png"
                         alt="Meetily Logo"
                         width={64}
                         height={64}
