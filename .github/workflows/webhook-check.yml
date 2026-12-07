@@ -1,0 +1,59 @@
+name: Webhook Check
+
+on:
+  push:
+    branches: [feat/commitment-webhook]
+  workflow_dispatch:
+
+env:
+  RUST_BACKTRACE: 1
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust check + tests (macOS)
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      # Pinned to match build-macos.yml (newer cargo breaks tauri-build / ort-sys OUT_DIR assumptions)
+      - uses: dtolnay/rust-toolchain@1.99.1
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ". -> target"
+
+      - name: Placeholders for tauri build script
+        run: |
+          mkdir -p frontend/out frontend/src-tauri/binaries
+          for b in llama-helper ffmpeg; do
+            touch "frontend/src-tauri/binaries/$b-aarch64-apple-darwin"
+            chmod +x "frontend/src-tauri/binaries/$b-aarch64-apple-darwin"
+          done
+
+      - name: cargo check
+        working-directory: frontend/src-tauri
+        run: cargo check --locked || cargo check
+
+      - name: cargo test (integrations)
+        working-directory: frontend/src-tauri
+        run: cargo test --lib integrations -- --nocapture
+
+  frontend:
+    name: Frontend typecheck
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 9.15.9
+          run_install: false
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '20'
+      - name: Install
+        working-directory: frontend
+        run: pnpm install --frozen-lockfile
+      - name: tsc
+        working-directory: frontend
+        run: npx tsc --noEmit -p .
