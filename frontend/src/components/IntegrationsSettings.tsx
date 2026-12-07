@@ -1,6 +1,6 @@
 'use client';
 
-import { useState, useEffect, useCallback } from 'react';
+import { useState, useEffect, useCallback, useRef } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { Eye, EyeOff, RefreshCw } from 'lucide-react';
@@ -390,7 +390,7 @@ export function IntegrationsSettings() {
                         {d.status}
                       </span>
                     </td>
-                    <td className="py-2 pr-3">{d.attempts}</td>
+                    <td className="py-2 pr-3">{d.attempts ?? 0}</td>
                     <td className="whitespace-nowrap py-2 pr-3">{formatTime(d.createdAt)}</td>
                     <td className="max-w-[16rem] break-words py-2 pr-3 text-xs text-red-600">
                       {d.lastError ?? (d.lastStatusCode ? `HTTP ${d.lastStatusCode}` : '')}
