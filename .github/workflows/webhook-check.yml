@@ -43,6 +43,10 @@ jobs:
         working-directory: frontend/src-tauri
         run: cargo test --lib openrouter_provider -- --nocapture
 
+      - name: cargo test (model download + onboarding)
+        working-directory: frontend/src-tauri
+        run: cargo test --lib -- summary_engine onboarding parakeet_engine
+
   frontend:
     name: Frontend typecheck
     runs-on: ubuntu-latest

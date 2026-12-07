@@ -115,12 +115,15 @@ struct ModelDeletionGuard {
 
 impl Drop for ModelDeletionGuard {
     fn drop(&mut self) {
-        let active = self.active_downloads.clone();
         let name = self.model_name.clone();
-        if let Ok(mut lock) = active.try_write() {
-            lock.remove(&name);
-        } else {
-            tokio::spawn(async move { active.write().await.remove(&name); });
+        match self.active_downloads.try_write() {
+            Ok(mut lock) => {
+                lock.remove(&name);
+            }
+            Err(_) => {
+                let active = self.active_downloads.clone();
+                tokio::spawn(async move { active.write().await.remove(&name); });
+            }
         }
     }
 }
@@ -863,8 +866,9 @@ impl ModelManager {
                     .map_err(|_| anyhow!("Timed out waiting for download cleanup"))?
                     .map_err(|_| anyhow!("Download ended before cleanup completed"))?;
             }
-            if let Some(Err(error)) = completion.borrow().clone() { return Err(anyhow!(error)); }
-
+            // Copy the result out so the watch borrow ends before `completion` drops.
+            let result = completion.borrow().clone();
+            if let Some(Err(error)) = result { return Err(anyhow!(error)); }
         }
         Ok(())
     }
