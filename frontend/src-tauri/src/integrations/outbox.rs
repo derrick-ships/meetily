@@ -2,6 +2,8 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::Serialize;
 use sqlx::SqlitePool;
 
+use sha2::{Digest, Sha256};
+
 use super::payload::{self, BuildArgs};
 use super::privacy::{self, Segment};
 use super::settings;
@@ -18,6 +20,12 @@ pub fn ts(t: DateTime<Utc>) -> String {
 pub fn backoff_secs(attempts: i64, base_secs: u64) -> u64 {
     let exp = attempts.clamp(0, 20) as u32;
     base_secs.saturating_mul(1u64 << exp).min(MAX_BACKOFF_SECS)
+}
+
+/// Short fingerprint of a destination URL (never the URL itself).
+pub fn destination_hash(url: &str) -> String {
+    let d = Sha256::digest(url.trim().as_bytes());
+    d.iter().take(8).map(|b| format!("{:02x}", b)).collect()
 }
 
 #[derive(Debug, PartialEq)]
@@ -40,36 +48,46 @@ pub async fn enqueue_meeting(
         return Ok(EnqueueOutcome::NotEnqueued);
     }
     let event_id = payload::event_id_for(meeting_id);
-    let filtered = privacy::apply(&s.privacy_mode, segments, &s.owner_aliases);
-    let p = payload::build(BuildArgs {
-        event: "meeting.completed",
-        event_id: event_id.clone(),
-        dry_run: false,
-        meeting_id,
-        title,
-        timezone: &s.timezone,
-        aliases: &s.owner_aliases,
-        mode: &s.privacy_mode,
-        segments_total: segments.len(),
-        truncated: filtered.truncated,
-        segments: &filtered.segments,
-        now,
-    });
-    let body = serde_json::to_string(&p).expect("payload serializes");
+    let url = s.url_trimmed().unwrap_or_default().to_string();
 
-    let (status, err, next): (&str, Option<&str>, Option<String>) =
+    // Skipped rows never keep a transcript on disk (payload = '').
+    let mut body = String::new();
+    let (status, err, next, dest): (&str, Option<&str>, Option<String>, Option<String>) =
         if privacy::is_excluded(title, &s.excluded_keywords) {
-            ("skipped", Some("excluded_by_keyword"), None)
-        } else if filtered.segments.is_empty() {
-            ("skipped", Some("no_commitment_candidates"), None)
+            ("skipped", Some("excluded_by_keyword"), None, None)
         } else {
-            ("pending", None, Some(ts(now + Duration::seconds(s.grace_seconds.max(0)))))
+            let filtered = privacy::apply(&s.privacy_mode, segments, &s.owner_aliases);
+            if filtered.segments.is_empty() {
+                ("skipped", Some("no_commitment_candidates"), None, None)
+            } else {
+                let p = payload::build_budgeted(BuildArgs {
+                    event: "meeting.completed",
+                    event_id: event_id.clone(),
+                    dry_run: false,
+                    meeting_id,
+                    title,
+                    timezone: &s.timezone,
+                    aliases: &s.owner_aliases,
+                    mode: &s.privacy_mode,
+                    segments_total: segments.len(),
+                    truncated: filtered.truncated,
+                    segments: &filtered.segments,
+                    now,
+                });
+                body = serde_json::to_string(&p).expect("payload serializes");
+                (
+                    "pending",
+                    None,
+                    Some(ts(now + Duration::seconds(s.grace_seconds.max(0)))),
+                    Some(destination_hash(&url)),
+                )
+            }
         };
 
     let res = sqlx::query(
         "INSERT OR IGNORE INTO webhook_outbox \
-         (event_id, event_type, meeting_id, meeting_title, payload, status, attempts, next_attempt_at, last_error, created_at) \
-         VALUES (?, 'meeting.completed', ?, ?, ?, ?, 0, ?, ?, ?)",
+         (event_id, event_type, meeting_id, meeting_title, payload, status, attempts, next_attempt_at, last_error, created_at, destination_hash) \
+         VALUES (?, 'meeting.completed', ?, ?, ?, ?, 0, ?, ?, ?, ?)",
     )
     .bind(&event_id)
     .bind(meeting_id)
@@ -79,6 +97,7 @@ pub async fn enqueue_meeting(
     .bind(next)
     .bind(err)
     .bind(ts(now))
+    .bind(dest)
     .execute(pool)
     .await?;
 
@@ -96,8 +115,10 @@ pub struct Claimed {
     pub id: i64,
     pub event_id: String,
     pub event_type: Option<String>,
+    pub meeting_title: Option<String>,
     pub payload: String,
     pub attempts: i64,
+    pub destination_hash: Option<String>,
 }
 
 /// Atomically flips due 'pending' rows to 'delivering' (attempts += 1).
@@ -106,7 +127,7 @@ pub async fn claim_due(pool: &SqlitePool, now: DateTime<Utc>, limit: i64) -> Res
         "UPDATE webhook_outbox SET status = 'delivering', attempts = COALESCE(attempts, 0) + 1 \
          WHERE id IN (SELECT id FROM webhook_outbox WHERE status = 'pending' \
                       AND (next_attempt_at IS NULL OR next_attempt_at <= ?) ORDER BY id LIMIT ?) \
-         RETURNING id, event_id, event_type, payload, attempts",
+         RETURNING id, event_id, event_type, meeting_title, payload, attempts, destination_hash",
     )
     .bind(ts(now))
     .bind(limit)
@@ -124,7 +145,7 @@ pub async fn reset_stale(pool: &SqlitePool) -> Result<u64, sqlx::Error> {
 pub async fn mark_delivered(pool: &SqlitePool, id: i64, code: u16, now: DateTime<Utc>) -> Result<(), sqlx::Error> {
     sqlx::query(
         "UPDATE webhook_outbox SET status = 'delivered', last_status_code = ?, last_error = NULL, \
-         delivered_at = ?, next_attempt_at = NULL WHERE id = ?",
+         delivered_at = ?, next_attempt_at = NULL, payload = '' WHERE id = ?",
     )
     .bind(code as i64)
     .bind(ts(now))
@@ -206,22 +227,50 @@ pub async fn list(pool: &SqlitePool, limit: i64) -> Result<Vec<Delivery>, sqlx::
     .await
 }
 
-pub async fn retry(pool: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
-    Ok(sqlx::query(
+/// Terminal skip by the worker (any non-terminal state); drops the stored transcript.
+pub async fn skip_terminal(pool: &SqlitePool, id: i64, reason: &str) -> Result<(), sqlx::Error> {
+    sqlx::query("UPDATE webhook_outbox SET status = 'skipped', last_error = ?, next_attempt_at = NULL, payload = '' WHERE id = ?")
+        .bind(reason)
+        .bind(id)
+        .execute(pool)
+        .await?;
+    Ok(())
+}
+
+pub async fn retry(pool: &SqlitePool, id: i64) -> Result<(), String> {
+    let row: Option<(String, Option<String>, String)> =
+        sqlx::query_as("SELECT status, last_error, payload FROM webhook_outbox WHERE id = ?")
+            .bind(id)
+            .fetch_optional(pool)
+            .await
+            .map_err(|e| e.to_string())?;
+    let Some((status, last_error, payload)) = row else {
+        return Err("Delivery not found".into());
+    };
+    if last_error.as_deref() == Some("excluded_by_keyword") {
+        return Err("excluded by keyword \u{2014} edit the keyword list to allow it".into());
+    }
+    if payload.is_empty() {
+        return Err("No transcript is retained for this delivery, so it cannot be retried".into());
+    }
+    if status != "failed" && status != "skipped" {
+        return Err("Only failed or skipped deliveries can be retried".into());
+    }
+    sqlx::query(
         "UPDATE webhook_outbox SET status = 'pending', attempts = 0, next_attempt_at = ?, last_error = NULL \
          WHERE id = ? AND status IN ('failed', 'skipped')",
     )
     .bind(ts(Utc::now()))
     .bind(id)
     .execute(pool)
-    .await?
-    .rows_affected()
-        == 1)
+    .await
+    .map_err(|e| e.to_string())?;
+    Ok(())
 }
 
 pub async fn skip(pool: &SqlitePool, id: i64) -> Result<bool, sqlx::Error> {
     Ok(sqlx::query(
-        "UPDATE webhook_outbox SET status = 'skipped', last_error = 'skipped_by_user', next_attempt_at = NULL \
+        "UPDATE webhook_outbox SET status = 'skipped', last_error = 'skipped_by_user', next_attempt_at = NULL, payload = '' \
          WHERE id = ? AND status = 'pending'",
     )
     .bind(id)
@@ -302,18 +351,41 @@ pub mod tests {
         let rows = list(&pool, 20).await.unwrap();
         assert!(rows.iter().all(|r| r.status == "skipped"));
         assert_eq!(rows[1].last_error.as_deref(), Some("excluded_by_keyword"));
+        // No transcript retained for skipped rows, and excluded rows cannot be retried.
+        for r in &rows {
+            assert_eq!(payload_of(&pool, r.id).await, "");
+        }
+        let err = retry(&pool, rows[1].id).await.unwrap_err();
+        assert!(err.contains("excluded by keyword"), "{}", err);
+        assert!(retry(&pool, rows[0].id).await.is_err());
         assert!(claim_due(&pool, now + Duration::hours(1), 10).await.unwrap().is_empty());
     }
 
+    async fn payload_of(pool: &SqlitePool, id: i64) -> String {
+        sqlx::query_scalar("SELECT payload FROM webhook_outbox WHERE id = ?").bind(id).fetch_one(pool).await.unwrap()
+    }
+
     #[tokio::test]
-    async fn skip_and_retry_transitions() {
+    async fn skip_clears_payload_and_retry_needs_payload() {
         let pool = test_pool().await;
         enable(&pool, "https://example.com/hook", 60).await;
         enqueue_meeting(&pool, "m1", "Sync", &sample_segments(), Utc::now()).await.unwrap();
         let id = list(&pool, 1).await.unwrap()[0].id;
+        assert!(!payload_of(&pool, id).await.is_empty());
         assert!(skip(&pool, id).await.unwrap());
         assert!(!skip(&pool, id).await.unwrap());
-        assert!(retry(&pool, id).await.unwrap());
+        assert_eq!(payload_of(&pool, id).await, "");
+        assert!(retry(&pool, id).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn failed_rows_are_retryable() {
+        let pool = test_pool().await;
+        enable(&pool, "https://example.com/hook", 60).await;
+        enqueue_meeting(&pool, "m1", "Sync", &sample_segments(), Utc::now()).await.unwrap();
+        let id = list(&pool, 1).await.unwrap()[0].id;
+        mark_failed(&pool, id, Some(500), "x").await.unwrap();
+        retry(&pool, id).await.unwrap();
         assert_eq!(list(&pool, 1).await.unwrap()[0].status, "pending");
     }
 }

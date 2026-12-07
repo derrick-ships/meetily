@@ -31,15 +31,38 @@ fn norm(s: &str) -> String {
     s.replace(['\u{2019}', '\u{2018}'], "'").to_lowercase()
 }
 
+/// Phrase match on word boundaries. When `strict_apostrophe` is set, a match followed by an
+/// apostrophe is rejected (so the cue "i can" does not match "i can't").
+fn contains_phrase(hay: &str, needle: &str, strict_apostrophe: bool) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(pos) = hay[start..].find(needle) {
+        let s = start + pos;
+        let e = s + needle.len();
+        let before_ok = hay[..s].chars().next_back().map_or(true, |c| !c.is_alphanumeric());
+        let after_ok = hay[e..]
+            .chars()
+            .next()
+            .map_or(true, |c| !c.is_alphanumeric() && !(strict_apostrophe && c == '\''));
+        if before_ok && after_ok {
+            return true;
+        }
+        start = s + hay[s..].chars().next().map_or(1, |c| c.len_utf8());
+    }
+    false
+}
+
 pub fn has_commitment_cue(text: &str) -> bool {
     let t = norm(text);
-    if CUES.iter().any(|c| t.contains(c)) {
+    if CUES.iter().any(|c| contains_phrase(&t, c, true)) {
         return true;
     }
-    if BY_WORDS.iter().any(|w| t.contains(&format!("by {}", w))) {
+    if BY_WORDS.iter().any(|w| contains_phrase(&t, &format!("by {}", w), true)) {
         return true;
     }
-    PARA_EL.iter().any(|d| t.contains(&format!("para el {}", d)))
+    PARA_EL.iter().any(|d| contains_phrase(&t, &format!("para el {}", d), true))
 }
 
 pub fn mentions_alias(text: &str, aliases: &[String]) -> bool {
@@ -47,8 +70,8 @@ pub fn mentions_alias(text: &str, aliases: &[String]) -> bool {
     aliases
         .iter()
         .map(|a| norm(a.trim()))
-        .filter(|a| !a.is_empty())
-        .any(|a| t.contains(&a))
+        .filter(|a| a.chars().count() >= 3)
+        .any(|a| contains_phrase(&t, &a, false))
 }
 
 pub fn is_excluded(title: &str, keywords: &[String]) -> bool {
@@ -156,6 +179,26 @@ mod tests {
         assert!(has_commitment_cue("Es para el lunes"));
         assert!(has_commitment_cue("I\u{2019}ll check"));
         assert!(!has_commitment_cue("nice weather today"));
+    }
+
+    #[test]
+    fn cues_respect_word_boundaries() {
+        assert!(has_commitment_cue("I can do that"));
+        assert!(!has_commitment_cue("I cannot attend"));
+        assert!(!has_commitment_cue("I can't make it"));
+        assert!(has_commitment_cue("ok, on it!"));
+        assert!(!has_commitment_cue("we built upon it"));
+        assert!(!has_commitment_cue("resend"));
+    }
+
+    #[test]
+    fn aliases_word_boundary_and_min_length() {
+        let a = vec!["Derrick".to_string(), "Jo".to_string(), "Ann".to_string()];
+        assert!(mentions_alias("thanks Derrick's team", &a));
+        assert!(!mentions_alias("Derricks", &a));
+        assert!(!mentions_alias("hi Jo", &a));
+        assert!(mentions_alias("hi Ann.", &a));
+        assert!(!mentions_alias("Joanna and Annabel", &a));
     }
 
     #[test]

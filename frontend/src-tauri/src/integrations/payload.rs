@@ -2,7 +2,7 @@ use chrono::{DateTime, Duration, SecondsFormat, Utc};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use super::privacy::Segment;
+use super::privacy::{self, Segment};
 
 #[derive(Debug, Serialize, Deserialize, PartialEq)]
 pub struct Payload {
@@ -60,6 +60,7 @@ pub fn event_id_for(meeting_id: &str) -> String {
     s
 }
 
+#[derive(Clone)]
 pub struct BuildArgs<'a> {
     pub event: &'a str,
     pub event_id: String,
@@ -118,6 +119,34 @@ pub fn build(a: BuildArgs) -> Payload {
     }
 }
 
+pub const MAX_PAYLOAD_BYTES: usize = 48_000;
+pub const MAX_TITLE_CHARS: usize = 200;
+
+/// Like `build`, but caps the title and drops lowest-priority segments (non-cue first, from the
+/// end) until the SERIALIZED payload is at most `MAX_PAYLOAD_BYTES`.
+pub fn build_budgeted(a: BuildArgs) -> Payload {
+    let title: String = a.title.chars().take(MAX_TITLE_CHARS).collect();
+    let mut segs: Vec<Segment> = a.segments.to_vec();
+    let mut truncated = a.truncated;
+    loop {
+        let mut cur = a.clone();
+        cur.title = &title;
+        cur.segments = &segs;
+        cur.truncated = truncated;
+        let p = build(cur);
+        let size = serde_json::to_vec(&p).map(|v| v.len()).unwrap_or(0);
+        if size <= MAX_PAYLOAD_BYTES || segs.is_empty() {
+            return p;
+        }
+        let victim = (0..segs.len())
+            .rev()
+            .find(|&i| !(privacy::has_commitment_cue(&segs[i].text) || privacy::mentions_alias(&segs[i].text, a.aliases)))
+            .unwrap_or(segs.len() - 1);
+        segs.remove(victim);
+        truncated = true;
+    }
+}
+
 /// Built-in EN/ES sample used by the "send test" command and the fixture test.
 pub fn sample_segments() -> Vec<Segment> {
     let lines = [
@@ -170,6 +199,54 @@ mod tests {
             segments: &f.segments,
             now: DateTime::parse_from_rfc3339("2026-12-07T15:00:00Z").unwrap().with_timezone(&Utc),
         })
+    }
+
+    fn spanish_transcript() -> Vec<Segment> {
+        (0..300)
+            .map(|i| Segment {
+                idx: i,
+                speaker: None,
+                start: Some(i as f64),
+                end: Some(i as f64 + 1.0),
+                text: format!("Te envío el guion mañana, ¿está bien? áéíóú ñÑ {} ", "ción ".repeat(60)),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn budget_holds_for_large_multibyte_transcripts_in_both_modes() {
+        let aliases: Vec<String> = vec!["Derrick".into()];
+        let all = spanish_transcript();
+        let title = "ñ".repeat(300);
+        for mode in ["full", "excerpts"] {
+            let f = privacy::apply(mode, &all, &aliases);
+            let p = build_budgeted(BuildArgs {
+                event: "meeting.completed",
+                event_id: event_id_for("big"),
+                dry_run: false,
+                meeting_id: "big",
+                title: &title,
+                timezone: "America/Bogota",
+                aliases: &aliases,
+                mode,
+                segments_total: all.len(),
+                truncated: f.truncated,
+                segments: &f.segments,
+                now: Utc::now(),
+            });
+            let len = serde_json::to_vec(&p).unwrap().len();
+            assert!(len <= MAX_PAYLOAD_BYTES, "{} mode: {} bytes", mode, len);
+            assert!(p.privacy.truncated, "{} mode should be flagged truncated", mode);
+            assert!(!p.segments.is_empty());
+            assert_eq!(p.meeting.title.chars().count(), MAX_TITLE_CHARS);
+        }
+    }
+
+    #[test]
+    fn budget_noop_for_small_payload() {
+        let p = sample_payload();
+        assert!(!p.privacy.truncated);
+        assert_eq!(p.segments.len(), 3);
     }
 
     #[test]

@@ -48,7 +48,7 @@ pub async fn webhook_send_test(state: State<'_, AppState>) -> Result<TestResult,
     let all = payload::sample_segments();
     let f = privacy::apply(&s.privacy_mode, &all, &s.owner_aliases);
     let event_id = uuid::Uuid::new_v4().to_string();
-    let p = payload::build(BuildArgs {
+    let p = payload::build_budgeted(BuildArgs {
         event: "meeting.test",
         event_id: event_id.clone(),
         dry_run: true,
@@ -80,10 +80,7 @@ pub async fn webhook_list_deliveries(state: State<'_, AppState>, limit: Option<i
 
 #[tauri::command]
 pub async fn webhook_retry_delivery(state: State<'_, AppState>, id: i64) -> Result<(), String> {
-    let changed = outbox::retry(state.db_manager.pool(), id).await.map_err(|e| e.to_string())?;
-    if !changed {
-        return Err("Only failed or skipped deliveries can be retried".into());
-    }
+    outbox::retry(state.db_manager.pool(), id).await?;
     worker::notifier().notify_one();
     Ok(())
 }

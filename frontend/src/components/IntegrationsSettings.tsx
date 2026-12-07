@@ -31,11 +31,11 @@ interface TestResult {
 interface Delivery {
   id: number;
   eventId: string;
-  eventType: string;
+  eventType: string | null;
   meetingId: string | null;
   meetingTitle: string | null;
   status: DeliveryStatus;
-  attempts: number;
+  attempts: number | null;
   nextAttemptAt: string | null;
   lastError: string | null;
   lastStatusCode: number | null;
@@ -96,7 +96,10 @@ export function IntegrationsSettings() {
     };
   }, []);
 
+  const inFlight = useRef(false);
   const fetchDeliveries = useCallback(async () => {
+    if (inFlight.current) return;
+    inFlight.current = true;
     try {
       const rows = await invoke<Delivery[]>('webhook_list_deliveries', { limit: 20 });
       setDeliveries(Array.isArray(rows) ? rows : []);
@@ -104,6 +107,7 @@ export function IntegrationsSettings() {
     } catch (e) {
       setDeliveriesError(errMsg(e));
     } finally {
+      inFlight.current = false;
       setDeliveriesLoading(false);
     }
   }, []);
@@ -253,7 +257,7 @@ export function IntegrationsSettings() {
               checked={settings.privacyMode === 'full'}
               onChange={() => update({ privacyMode: 'full' })}
             />
-            <span>Full transcript (capped at ~60 KB)</span>
+            <span>Full transcript (capped at ~48 KB)</span>
           </label>
         </fieldset>
 
@@ -267,7 +271,7 @@ export function IntegrationsSettings() {
             value={aliasesText}
             onChange={(e) => setAliasesText(e.target.value)}
           />
-          <p className="text-xs text-gray-500">Used to tell your commitments from other people&apos;s.</p>
+          <p className="text-xs text-gray-500">Used to tell your commitments from other people&apos;s. These names are also sent in the payload, along with the meeting title.</p>
         </div>
 
         <div className="space-y-2">
@@ -402,7 +406,7 @@ export function IntegrationsSettings() {
                           Skip
                         </Button>
                       )}
-                      {(d.status === 'failed' || d.status === 'skipped') && (
+                      {d.status === 'failed' && d.lastError !== 'excluded_by_keyword' && (
                         <Button
                           variant="outline"
                           size="sm"
