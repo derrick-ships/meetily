@@ -135,7 +135,14 @@ impl SettingsRepository {
             "SELECT {} FROM settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        let api_key: Option<Option<String>> = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        let api_key = api_key.flatten().filter(|key| !key.trim().is_empty());
+        if provider == "openrouter" && api_key.is_none() {
+            let fallback: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT openRouterApiKey FROM transcript_settings WHERE id = '1' LIMIT 1",
+            ).fetch_optional(pool).await?;
+            return Ok(fallback.flatten().filter(|key| !key.trim().is_empty()));
+        }
         Ok(api_key)
     }
 

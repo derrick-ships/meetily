@@ -82,8 +82,17 @@ export function useRecordingStart(
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
-      // Cloud transcription has no local model; Rust validates the API key before capture.
-      if (provider === 'openrouter') return true;
+      if (provider === 'openrouter') {
+        let key: string | null;
+        try { key = await invoke<string | null>('api_get_transcript_api_key', { provider: 'openrouter' }); }
+        catch (error) { console.error('OpenRouter key lookup failed:', error); toast.error('Could not load your OpenRouter API key. Check Settings and try again.'); return false; }
+        if (!key?.trim()) {
+          toast.error('Add your OpenRouter API key in Settings -> Transcription to record');
+          showModal?.('modelSelector');
+          return false;
+        }
+        return true;
+      }
       const commands = getProviderCommands(provider);
 
       if (commands) {
@@ -97,7 +106,7 @@ export function useRecordingStart(
       console.error('Failed to check transcription model status:', error);
       return false;
     }
-  }, [getTranscriptionProvider]);
+  }, [getTranscriptionProvider, showModal]);
 
   // Check download status for the selected local transcription provider.
   const checkIfModelDownloading = useCallback(async (): Promise<boolean> => {
@@ -130,6 +139,7 @@ export function useRecordingStart(
       // Check the selected transcription model before starting.
       const modelReady = await checkModelReady();
       if (!modelReady) {
+        if (await getTranscriptionProvider() === 'openrouter') { setStatus(RecordingStatus.IDLE); return; }
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
           toast.info('Model download in progress', {
@@ -207,7 +217,7 @@ export function useRecordingStart(
     } finally {
       isStartingRef.current = false;
     }
-  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, selectedDevices, showModal, setStatus]);
+  }, [generateMeetingTitle, setMeetingTitle, setIsRecording, clearTranscripts, setIsMeetingActive, checkModelReady, checkIfModelDownloading, getTranscriptionProvider, selectedDevices, showModal, setStatus]);
 
   // Check for autoStartRecording flag and start recording automatically
   useEffect(() => {
@@ -222,6 +232,7 @@ export function useRecordingStart(
           // Check the selected transcription model before starting.
           const modelReady = await checkModelReady();
           if (!modelReady) {
+            if (await getTranscriptionProvider() === 'openrouter') { setStatus(RecordingStatus.IDLE); setIsAutoStarting(false); return; }
             const isDownloading = await checkIfModelDownloading();
             if (isDownloading) {
               toast.info('Model download in progress', {
@@ -303,6 +314,7 @@ export function useRecordingStart(
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,
+    getTranscriptionProvider,
     showModal,
     setStatus,
   ]);
@@ -321,6 +333,7 @@ export function useRecordingStart(
       // Check the selected transcription model before starting.
       const modelReady = await checkModelReady();
       if (!modelReady) {
+        if (await getTranscriptionProvider() === 'openrouter') { setStatus(RecordingStatus.IDLE); setIsAutoStarting(false); return; }
         const isDownloading = await checkIfModelDownloading();
         if (isDownloading) {
           toast.info('Model download in progress', {
@@ -403,6 +416,7 @@ export function useRecordingStart(
     setIsMeetingActive,
     checkModelReady,
     checkIfModelDownloading,
+    getTranscriptionProvider,
     showModal,
     setStatus,
   ]);

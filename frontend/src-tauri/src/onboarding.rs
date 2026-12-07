@@ -1,7 +1,7 @@
 use serde::{Deserialize, Serialize};
 use tauri::{AppHandle, Runtime};
 use tauri_plugin_store::StoreExt;
-use log::{info, warn, error};
+use log::{info, warn};
 use anyhow::Result;
 
 use crate::state::AppState;
@@ -11,6 +11,8 @@ use crate::database::repositories::setting::SettingsRepository;
 #[derive(Debug, Serialize, Deserialize, Clone)]
 pub struct OnboardingStatus {
     pub version: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub setup_mode: Option<String>,
     pub completed: bool,
     pub current_step: u8,
     pub model_status: ModelStatus,
@@ -29,6 +31,7 @@ impl Default for OnboardingStatus {
     fn default() -> Self {
         Self {
             version: "1.0".to_string(),
+            setup_mode: None,
             completed: false,
             current_step: 1,
             model_status: ModelStatus {
@@ -167,57 +170,45 @@ pub async fn reset_onboarding_status_cmd<R: Runtime>(
         .map_err(|e| format!("Failed to reset onboarding status: {}", e))
 }
 
+fn complete_status(status: &mut OnboardingStatus, is_cloud: bool, model: Option<String>) {
+    status.completed = true;
+    status.current_step = 4;
+    status.setup_mode = Some(if is_cloud { "cloud" } else { "local" }.to_string());
+    status.last_updated = chrono::Utc::now().to_rfc3339();
+    if is_cloud {
+        status.model_status.parakeet = "skipped".to_string();
+        status.model_status.summary = "skipped".to_string();
+        status.model_status.selected_summary_model = None;
+    } else {
+        status.model_status.parakeet = "downloaded".to_string();
+        if status.model_status.summary != "cancelled" {
+            status.model_status.summary = "downloaded".to_string();
+        }
+        status.model_status.selected_summary_model = model;
+    }
+}
+
 #[tauri::command]
 pub async fn complete_onboarding<R: Runtime>(
     app: AppHandle<R>,
     state: tauri::State<'_, AppState>,
-    model: String,
+    model: Option<String>,
+    setup_mode: Option<String>,
 ) -> Result<(), String> {
-    info!("Completing onboarding with builtin-ai model: {}", model);
-
-    // Step 1: Save model configuration to SQLite database FIRST
-    let pool = state.db_manager.pool();
-
-    // Onboarding always uses builtin-ai (local LLM)
-    if let Err(e) = SettingsRepository::save_model_config(
-        pool,
-        "builtin-ai",
-        &model,
-        "large-v3",
-        None,
-    ).await {
-        error!("Failed to save builtin-ai model config: {}", e);
-        return Err(format!("Failed to save builtin-ai model config: {}", e));
+    let is_cloud = setup_mode.as_deref() == Some("cloud");
+    let model = model.unwrap_or_else(|| "qwen3.5:4b".to_string());
+    if !is_cloud {
+        let pool = state.db_manager.pool();
+        SettingsRepository::save_model_config(pool, "builtin-ai", &model, "large-v3", None)
+            .await.map_err(|e| format!("Failed to save builtin-ai model config: {}", e))?;
+        SettingsRepository::save_transcript_config(pool, "parakeet", crate::config::DEFAULT_PARAKEET_MODEL)
+            .await.map_err(|e| format!("Failed to save transcription model config: {}", e))?;
     }
-    info!("Saved builtin-ai model config: model={}", model);
-
-    // Save transcription model config (parakeet provider) - always parakeet
-    if let Err(e) = SettingsRepository::save_transcript_config(
-        pool,
-        "parakeet",
-        crate::config::DEFAULT_PARAKEET_MODEL,
-    ).await {
-        error!("Failed to save transcription model config: {}", e);
-        return Err(format!("Failed to save transcription model config: {}", e));
-    }
-    info!("Saved transcription model config: provider=parakeet, model={}", crate::config::DEFAULT_PARAKEET_MODEL);
-
-    // Step 2: Only NOW mark onboarding as complete (after DB operations succeed)
-    let mut status = load_onboarding_status(&app)
-        .await
+    let mut status = load_onboarding_status(&app).await
         .map_err(|e| format!("Failed to load onboarding status: {}", e))?;
-
-    status.completed = true;
-    status.current_step = 4; // Max step (4 on macOS with permissions, 3 on other platforms)
-    status.model_status.parakeet = "downloaded".to_string();
-    status.model_status.summary = "downloaded".to_string();
-    status.model_status.selected_summary_model = Some(model.clone());
-
-    save_onboarding_status(&app, &status)
-        .await
+    complete_status(&mut status, is_cloud, Some(model));
+    save_onboarding_status(&app, &status).await
         .map_err(|e| format!("Failed to save completed onboarding status: {}", e))?;
-
-    info!("Onboarding completed successfully with model: {}", model);
     Ok(())
 }
 
@@ -242,5 +233,17 @@ mod tests {
         .expect("old onboarding status should remain compatible");
 
         assert_eq!(status.model_status.selected_summary_model, None);
+        assert_eq!(status.setup_mode, None);
+    }
+    #[test]
+    fn cloud_completion_round_trips() {
+        let mut status = OnboardingStatus::default();
+        complete_status(&mut status, true, Some("model".into()));
+        let decoded: OnboardingStatus = serde_json::from_str(&serde_json::to_string(&status).unwrap()).unwrap();
+        assert!(decoded.completed);
+        assert_eq!(decoded.setup_mode.as_deref(), Some("cloud"));
+        assert_eq!(decoded.model_status.parakeet, "skipped");
+        assert_eq!(decoded.model_status.summary, "skipped");
+        assert_eq!(decoded.model_status.selected_summary_model, None);
     }
 }

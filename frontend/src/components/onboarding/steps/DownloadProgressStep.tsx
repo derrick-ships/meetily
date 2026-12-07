@@ -8,6 +8,8 @@ import { useOnboarding } from '@/contexts/OnboardingContext';
 import { toast } from 'sonner';
 import { motion, AnimatePresence } from 'framer-motion';
 import { getSummaryModelSizeLabel, getSummaryModelSizeMb } from '@/lib/onboarding-summary-model';
+import { reduceSummaryDownloadProgress } from '@/lib/onboarding-utils';
+import { cancelAndRemovePartial, cleanupWarning } from '@/lib/download-cleanup';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
@@ -26,12 +28,16 @@ interface DownloadState {
 export function DownloadProgressStep() {
   const {
     goNext,
+    goPrevious,
+    setSetupMode,
+    cancelAndDeleteLocalDownloads,
     selectedSummaryModel,
     recommendedSummaryModel,
     parakeetDownloaded,
     setParakeetDownloaded,
     summaryModelDownloaded,
     setSummaryModelDownloaded,
+    setSummaryDownloadCancelled,
     startBackgroundDownloads,
     completeOnboarding,
   } = useOnboarding();
@@ -54,6 +60,9 @@ export function DownloadProgressStep() {
     speedMbps: 0,
   });
 
+  const [isSwitchingOrGoingBack, setIsSwitchingOrGoingBack] = useState(false);
+  const parakeetCancelledRef = useRef(false);
+  const summaryCancelledRef = useRef(false);
   const [isCompleting, setIsCompleting] = useState(false);
   const parakeetDownloadStartedRef = useRef(false);
   const summaryDownloadStartedRef = useRef(false);
@@ -70,6 +79,7 @@ export function DownloadProgressStep() {
 
     console.log('[DownloadProgressStep] Retrying Parakeet download');
     retryingRef.current = true;
+    parakeetCancelledRef.current = false;
 
     // Reset error state
     setParakeetState((prev) => ({
@@ -113,6 +123,8 @@ export function DownloadProgressStep() {
 
     console.log('[DownloadProgressStep] Retrying summary model download');
     retryingSummaryRef.current = true;
+    summaryCancelledRef.current = false;
+    setSummaryDownloadCancelled(false);
 
     // Reset error state
     setSummaryState((prev) => ({
@@ -202,7 +214,9 @@ export function DownloadProgressStep() {
         const { modelName, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
         if (modelName !== PARAKEET_MODEL) return;
 
+        if (parakeetCancelledRef.current && status !== 'cancelled') return;
         if (status === 'cancelled') {
+          parakeetCancelledRef.current = true;
           setParakeetState((prev) => ({
             ...prev,
             status: 'cancelled',
@@ -232,7 +246,7 @@ export function DownloadProgressStep() {
     const unlistenComplete = listen<{ modelName: string }>(
       'parakeet-model-download-complete',
       (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
+        if (event.payload.modelName === PARAKEET_MODEL && !parakeetCancelledRef.current) {
           setParakeetState((prev) => ({ ...prev, status: 'completed', progress: 100 }));
           setParakeetDownloaded(true);
         }
@@ -242,7 +256,7 @@ export function DownloadProgressStep() {
     const unlistenError = listen<{ modelName: string; error: string }>(
       'parakeet-model-download-error',
       (event) => {
-        if (event.payload.modelName === PARAKEET_MODEL) {
+        if (event.payload.modelName === PARAKEET_MODEL && !parakeetCancelledRef.current) {
           setParakeetState((prev) => ({
             ...prev,
             status: 'error',
@@ -270,23 +284,13 @@ export function DownloadProgressStep() {
       status: string;
       error?: string;
     }>('builtin-ai-download-progress', (event) => {
-      const { model, progress, downloaded_mb, total_mb, speed_mbps, status, error } = event.payload;
+      const { model, status } = event.payload;
       if (selectedSummaryModel && model === selectedSummaryModel) {
-        setSummaryState((prev) => ({
-          ...prev,
-          status: status === 'completed'
-            ? 'completed'
-            : status === 'error'
-            ? 'error'
-            : 'downloading',
-          progress,
-          downloadedMb: downloaded_mb ?? prev.downloadedMb,
-          totalMb: (total_mb ?? prev.totalMb) || getSummaryModelSizeMb(model),
-          speedMbps: speed_mbps ?? prev.speedMbps,
-          error: status === 'error' ? error : undefined,
-        }));
+        if (summaryCancelledRef.current && status !== 'cancelled') return;
+        if (status === 'cancelled') summaryCancelledRef.current = true;
+        setSummaryState((prev) => reduceSummaryDownloadProgress(prev, event.payload));
 
-        if (status === 'completed' || progress >= 100) {
+        if (status === 'completed') {
           setSummaryModelDownloaded(true);
         }
       }
@@ -399,6 +403,25 @@ export function DownloadProgressStep() {
     }
   };
 
+  const cancelCard = async (kind: 'parakeet' | 'summary') => {
+    const modelName = kind === 'parakeet' ? PARAKEET_MODEL : selectedSummaryModel;
+    if (kind === 'parakeet') {
+      parakeetDownloadStartedRef.current = true;
+      parakeetCancelledRef.current = true;
+      setParakeetDownloaded(false);
+      setParakeetState(prev => ({ ...prev, status: 'cancelled', progress: 0, downloadedMb: 0, speedMbps: 0 }));
+    } else {
+      summaryDownloadStartedRef.current = true;
+      summaryCancelledRef.current = true;
+      setSummaryDownloadCancelled(true);
+      setSummaryModelDownloaded(false);
+      setSummaryState(prev => ({ ...prev, status: 'cancelled', progress: 0, downloadedMb: 0, speedMbps: 0 }));
+    }
+    if (!modelName) return;
+    try { await cancelAndRemovePartial(kind, modelName); }
+    catch (error) { console.warn(error); toast.warning(cleanupWarning); }
+  };
+
   const renderDownloadCard = (
     title: string,
     icon: React.ReactNode,
@@ -438,6 +461,7 @@ export function DownloadProgressStep() {
         </div>
       </div>
 
+      {state.status === 'downloading' && <button type="button" className="mb-3 text-sm underline" onClick={() => cancelCard(title === 'Transcription Engine' ? 'parakeet' : 'summary')}>Cancel &amp; delete</button>}
       {/* Progress Bar */}
       {(state.status === 'downloading' || state.status === 'completed') && (
         <div className="space-y-2">
@@ -544,12 +568,11 @@ export function DownloadProgressStep() {
             disabled={!parakeetDownloaded || isCompleting}
             className="w-full h-11 bg-gray-900 hover:bg-gray-800 text-white disabled:opacity-50 disabled:cursor-not-allowed"
           >
-            {(isCompleting || !parakeetDownloaded) ? (
-              <Loader2 className="w-4 h-4 mr-2 animate-spin" />
-            ) : (
-              'Continue'
-            )}
+            {isCompleting && <Loader2 className="w-4 h-4 mr-2 animate-spin" />}
+            {!parakeetDownloaded ? 'Continue (requires Transcription Engine)' : 'Continue'}
           </Button>
+          <button type="button" disabled={isSwitchingOrGoingBack} className="mt-4 w-full text-sm underline" onClick={async () => { setIsSwitchingOrGoingBack(true); try { const result = await cancelAndDeleteLocalDownloads(); if (result?.warningMessage) toast.warning(result.warningMessage); setSetupMode('cloud'); } finally { setIsSwitchingOrGoingBack(false); } }}>Use Cloud APIs instead (0 MB)</button>
+          <button type="button" disabled={isSwitchingOrGoingBack} className="mt-4 w-full text-sm underline" onClick={async () => { setIsSwitchingOrGoingBack(true); try { const result = await cancelAndDeleteLocalDownloads(); if (result?.warningMessage) toast.warning(result.warningMessage); goPrevious(); } finally { setIsSwitchingOrGoingBack(false); } }}>Back</button>
         </div>
       </div>
     </OnboardingContainer>

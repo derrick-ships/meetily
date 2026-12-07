@@ -1,3 +1,4 @@
+import { CloudApiSetupStep } from './steps/CloudApiSetupStep';
 import React, { useEffect } from 'react';
 import { useOnboarding } from '@/contexts/OnboardingContext';
 import {
@@ -12,7 +13,7 @@ interface OnboardingFlowProps {
 }
 
 export function OnboardingFlow({ onComplete }: OnboardingFlowProps) {
-  const { currentStep } = useOnboarding();
+  const { currentStep, setupMode } = useOnboarding();
   const [isMac, setIsMac] = React.useState(false);
 
   useEffect(() => {
@@ -41,7 +42,7 @@ export function OnboardingFlow({ onComplete }: OnboardingFlowProps) {
     <div className="onboarding-flow">
       {currentStep === 1 && <WelcomeStep />}
       {currentStep === 2 && <SetupOverviewStep />}
-      {currentStep === 3 && <DownloadProgressStep />}
+      {currentStep === 3 && (setupMode === 'cloud' ? <CloudApiSetupStep /> : <DownloadProgressStep />)}
       {currentStep === 4 && isMac && <PermissionsStep />}
     </div>
   );

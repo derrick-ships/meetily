@@ -11,7 +11,8 @@ use serde::{Deserialize, Serialize};
 use std::time::Duration;
 use tokio::fs::{self, OpenOptions};
 use tokio::io::{AsyncWriteExt, BufWriter};
-use tokio::sync::RwLock;
+use tokio::sync::{RwLock, watch};
+use tokio_util::sync::CancellationToken;
 use tokio::time::timeout;
 
 use super::models::{get_available_models, get_model_by_name};
@@ -107,6 +108,78 @@ pub struct ModelInfo {
 // Model Manager
 // ============================================================================
 
+struct ModelDeletionGuard {
+    model_name: String,
+    active_downloads: Arc<RwLock<HashSet<String>>>,
+}
+
+impl Drop for ModelDeletionGuard {
+    fn drop(&mut self) {
+        let active = self.active_downloads.clone();
+        let name = self.model_name.clone();
+        if let Ok(mut lock) = active.try_write() {
+            lock.remove(&name);
+        } else {
+            tokio::spawn(async move { active.write().await.remove(&name); });
+        }
+    }
+}
+
+struct CancellationHandle {
+    token: CancellationToken,
+    completion: watch::Sender<Option<Result<(), String>>>,
+}
+
+// Owns registration until cleanup has completed, even if the caller aborts the future.
+struct ActiveDownloadGuard {
+    model_name: String,
+    active_downloads: Arc<RwLock<HashSet<String>>>,
+    cancellations: Arc<RwLock<HashMap<String, Arc<CancellationHandle>>>>,
+    handle: Arc<CancellationHandle>,
+    armed: bool,
+}
+
+impl Drop for ActiveDownloadGuard {
+    fn drop(&mut self) {
+        if !self.armed { return; }
+        let active = self.active_downloads.clone();
+        let cancellations = self.cancellations.clone();
+        let name = self.model_name.clone();
+        let handle = self.handle.clone();
+        if let Ok(mut active_lock) = active.try_write() {
+            if let Ok(mut cancel_lock) = cancellations.try_write() {
+                if cancel_lock.get(&name).is_some_and(|entry| Arc::ptr_eq(entry, &handle)) {
+                    cancel_lock.remove(&name);
+                    active_lock.remove(&name);
+                }
+                handle.completion.send_replace(Some(Err("Download ended unexpectedly".into())));
+                return;
+            }
+        }
+        let fallback_handle = handle.clone();
+        let cleanup = async move {
+            let mut active_lock = active.write().await;
+            let mut cancel_lock = cancellations.write().await;
+            if cancel_lock.get(&name).is_some_and(|entry| Arc::ptr_eq(entry, &handle)) {
+                cancel_lock.remove(&name);
+                active_lock.remove(&name);
+            }
+            handle.completion.send_replace(Some(Err("Download ended unexpectedly".into())));
+        };
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn(cleanup);
+        } else {
+            // No runtime is available to drive async lock acquisition.
+            let _ = std::thread::Builder::new().spawn(move || {
+                match tokio::runtime::Builder::new_current_thread().build() {
+                    Ok(runtime) => runtime.block_on(cleanup),
+                    Err(_) => { fallback_handle.completion.send_replace(Some(Err("Download cleanup could not start".into()))); }
+                }
+            });
+        }
+    }
+}
+
 pub struct ModelManager {
     /// Directory where models are stored
     models_dir: PathBuf,
@@ -118,7 +191,7 @@ pub struct ModelManager {
     active_downloads: Arc<RwLock<HashSet<String>>>,
 
     /// Cancellation flag for current download
-    cancel_download_flag: Arc<RwLock<Option<String>>>,
+    cancellations: Arc<RwLock<HashMap<String, Arc<CancellationHandle>>>>,
 }
 
 impl ModelManager {
@@ -160,7 +233,7 @@ impl ModelManager {
             models_dir,
             available_models: Arc::new(RwLock::new(HashMap::new())),
             active_downloads: Arc::new(RwLock::new(HashSet::new())),
-            cancel_download_flag: Arc::new(RwLock::new(None)),
+            cancellations: Arc::new(RwLock::new(HashMap::new())),
         })
     }
 
@@ -353,33 +426,73 @@ impl ModelManager {
         model_name: &str,
         progress_callback: Option<Box<dyn Fn(DownloadProgress) + Send>>,
     ) -> Result<()> {
-        log::info!("Starting download for model: {}", model_name);
-
-        // Check if already downloading
-        {
-            let active = self.active_downloads.read().await;
-            if active.contains(model_name) {
-                log::warn!("Download already in progress for model: {}", model_name);
-                return Err(anyhow!("Download already in progress"));
-            }
-        }
-
-        // Get model definition
         let model_def = get_model_by_name(model_name)
             .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
-
-        // Add to active downloads
+        let (completion, _) = watch::channel(None);
+        let handle = Arc::new(CancellationHandle { token: CancellationToken::new(), completion });
         {
             let mut active = self.active_downloads.write().await;
+            if active.contains(model_name) {
+                return Err(anyhow!("Download already in progress"));
+            }
+            let mut cancellations = self.cancellations.write().await;
             active.insert(model_name.to_string());
+            cancellations.insert(model_name.to_string(), handle.clone());
         }
-
-        // Clear cancellation flag
+        let mut guard = ActiveDownloadGuard {
+            model_name: model_name.to_string(),
+            active_downloads: self.active_downloads.clone(),
+            cancellations: self.cancellations.clone(),
+            handle: handle.clone(),
+            armed: true,
+        };
+        // Dropping the download future closes its writer before cancellation cleanup.
+        let (mut result, cancelled) = {
+            let work = self.download_model_inner(model_name, progress_callback);
+            tokio::pin!(work);
+            tokio::select! {
+                biased;
+                _ = handle.token.cancelled() => (Err(anyhow!("CANCELLED: Download cancelled by user")), true),
+                result = &mut work => (result, false),
+            }
+        };
+        if cancelled {
+            let path = self.models_dir.join(&model_def.gguf_file);
+            if let Err(e) = fs::remove_file(&path).await {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    result = Err(anyhow!("Could not remove cancelled download: {}", e));
+                }
+            }
+            if let Some(info) = self.available_models.write().await.get_mut(model_name) {
+                info.status = ModelStatus::NotDownloaded;
+            }
+        } else if result.is_err() {
+            if let Some(info) = self.available_models.write().await.get_mut(model_name) {
+                if matches!(info.status, ModelStatus::Downloading { .. }) {
+                    info.status = ModelStatus::Error(result.as_ref().unwrap_err().to_string());
+                }
+            }
+        }
         {
-            let mut cancel_flag = self.cancel_download_flag.write().await;
-            *cancel_flag = None;
+            let mut active = self.active_downloads.write().await;
+            self.cancellations.write().await.remove(model_name);
+            active.remove(model_name);
+            let cleanup = if cancelled && !result.as_ref().err().map(|e| e.to_string().starts_with("CANCELLED:")).unwrap_or(false) {
+                Err(result.as_ref().unwrap_err().to_string())
+            } else { Ok(()) };
+            handle.completion.send_replace(Some(cleanup));
+            guard.armed = false;
         }
+        result
+    }
 
+    async fn download_model_inner(
+        &self,
+        model_name: &str,
+        progress_callback: Option<Box<dyn Fn(DownloadProgress) + Send>>,
+    ) -> Result<()> {
+        let model_def = get_model_by_name(model_name)
+            .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
         // Update status to downloading
         {
             let mut models = self.available_models.write().await;
@@ -410,12 +523,6 @@ impl ModelManager {
                         if let Some(model_info) = models.get_mut(model_name) {
                             model_info.status = ModelStatus::Available;
                         }
-                    }
-
-                    // Remove from active downloads
-                    {
-                        let mut active = self.active_downloads.write().await;
-                        active.remove(model_name);
                     }
 
                     // Report 100% progress
@@ -507,8 +614,6 @@ impl ModelManager {
             }
             (response.content_length().unwrap_or(0), false)
         } else {
-            let mut active = self.active_downloads.write().await;
-            active.remove(model_name);
             return Err(anyhow!("Download failed with status: {}", response.status()));
         };
 
@@ -557,33 +662,6 @@ impl ModelManager {
         let mut stream = response.bytes_stream();
 
         loop {
-            // Check for cancellation
-            {
-                let cancel_flag = self.cancel_download_flag.read().await;
-                if cancel_flag.as_ref() == Some(&model_name.to_string()) {
-                    log::info!("Download cancelled for model: {}", model_name);
-
-                    // Flush and keep partial file for resume on next attempt
-                    let _ = writer.flush().await;
-                    drop(writer);
-
-                    // Remove from active downloads
-                    let mut active = self.active_downloads.write().await;
-                    active.remove(model_name);
-
-                    // Update status
-                    {
-                        let mut models = self.available_models.write().await;
-                        if let Some(model_info) = models.get_mut(model_name) {
-                            model_info.status = ModelStatus::NotDownloaded;
-                        }
-                    }
-
-                    // Use special marker prefix to distinguish cancellation from other errors
-                    return Err(anyhow!("CANCELLED: Download cancelled by user"));
-                }
-            }
-
             // Add per-chunk timeout (30 seconds) to detect stalled connections
             let next_result = timeout(Duration::from_secs(30), stream.next()).await;
 
@@ -592,10 +670,6 @@ impl ModelManager {
                 Err(_) => {
                     log::warn!("Download timeout for {}: no data received for 30 seconds", model_name);
                     let _ = writer.flush().await;
-
-                    // Cleanup: Remove from active downloads
-                    let mut active = self.active_downloads.write().await;
-                    active.remove(model_name);
 
                     // Set model status to Error (NOT NotDownloaded) so UI can show retry button
                     {
@@ -617,10 +691,6 @@ impl ModelManager {
                         Err(e) => {
                             log::error!("Download error for {}: {:?}", model_name, e);
                             let _ = writer.flush().await;
-
-                            // Cleanup: Remove from active downloads
-                            let mut active = self.active_downloads.write().await;
-                            active.remove(model_name);
 
                             // Categorize error for user-friendly message
                             let error_msg = if e.is_timeout() {
@@ -744,10 +814,6 @@ impl ModelManager {
                 }
             }
 
-            // Remove from active downloads
-            let mut active = self.active_downloads.write().await;
-            active.remove(model_name);
-
             return Err(anyhow!("File validation failed: {}", e));
         }
 
@@ -758,12 +824,6 @@ impl ModelManager {
                 model_info.status = ModelStatus::Available;
                 model_info.path = file_path.clone();
             }
-        }
-
-        // Remove from active downloads
-        {
-            let mut active = self.active_downloads.write().await;
-            active.remove(model_name);
         }
 
         Ok(())
@@ -794,28 +854,18 @@ impl ModelManager {
 
     /// Cancel an ongoing download
     pub async fn cancel_download(&self, model_name: &str) -> Result<()> {
-        log::info!("Cancelling download for model: {}", model_name);
-
-        // Set cancellation flag - download loop will detect this and handle cleanup
-        {
-            let mut cancel_flag = self.cancel_download_flag.write().await;
-            *cancel_flag = Some(model_name.to_string());
-        }
-
-        // Note: active_downloads cleanup is handled by the download loop when it detects
-        // the cancellation flag. This avoids double-removal race condition.
-
-        // Update status immediately for UI responsiveness
-        {
-            let mut models = self.available_models.write().await;
-            if let Some(model_info) = models.get_mut(model_name) {
-                model_info.status = ModelStatus::NotDownloaded;
+        let handle = self.cancellations.read().await.get(model_name).cloned();
+        if let Some(handle) = handle {
+            let mut completion = handle.completion.subscribe();
+            handle.token.cancel();
+            if completion.borrow().is_none() {
+                timeout(Duration::from_secs(5), completion.changed()).await
+                    .map_err(|_| anyhow!("Timed out waiting for download cleanup"))?
+                    .map_err(|_| anyhow!("Download ended before cleanup completed"))?;
             }
+            if let Some(Err(error)) = completion.borrow().clone() { return Err(anyhow!(error)); }
+
         }
-
-        // Brief delay to let download loop detect cancellation
-        tokio::time::sleep(tokio::time::Duration::from_millis(100)).await;
-
         Ok(())
     }
 
@@ -826,6 +876,16 @@ impl ModelManager {
         let model_def = get_model_by_name(model_name)
             .ok_or_else(|| anyhow!("Unknown model: {}", model_name))?;
 
+        {
+            let mut active = self.active_downloads.write().await;
+            if !active.insert(model_name.to_string()) {
+                return Err(anyhow!("Cannot delete model while download is active"));
+            }
+        }
+        let _deletion_guard = ModelDeletionGuard {
+            model_name: model_name.to_string(),
+            active_downloads: self.active_downloads.clone(),
+        };
         let file_path = self.models_dir.join(&model_def.gguf_file);
 
         if file_path.exists() {
@@ -847,5 +907,52 @@ impl ModelManager {
     /// Get models directory path
     pub fn get_models_directory(&self) -> PathBuf {
         self.models_dir.clone()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn cancellation_cleans_registration_and_wakes_waiters() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = Arc::new(ModelManager::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap());
+        let model = get_available_models().into_iter().next().unwrap();
+        let name = model.name.clone();
+        let (completion, _) = watch::channel(None);
+        let handle = Arc::new(CancellationHandle { token: CancellationToken::new(), completion });
+        manager.active_downloads.write().await.insert(name.clone());
+        manager.cancellations.write().await.insert(name.clone(), handle.clone());
+        let guard = ActiveDownloadGuard {
+            model_name: name.clone(), active_downloads: manager.active_downloads.clone(),
+            cancellations: manager.cancellations.clone(), handle: handle.clone(), armed: true,
+        };
+        let mut completion = handle.completion.subscribe();
+        let token = handle.token.clone();
+        let task = tokio::spawn(async move { token.cancelled().await; drop(guard); });
+        // Aborted work is reported as an error, but cancellation still completes and wakes waiters.
+        assert!(manager.cancel_download(&name).await.is_err());
+        task.await.unwrap();
+        assert!(handle.token.is_cancelled());
+        completion.changed().await.unwrap();
+        assert!(completion.borrow().is_some());
+        assert!(!manager.active_downloads.read().await.contains(&name));
+        assert!(!manager.cancellations.read().await.contains_key(&name));
+    }
+
+    #[tokio::test]
+    async fn delete_rejects_active_and_removes_partial() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = ModelManager::new_with_models_dir(Some(dir.path().to_path_buf())).unwrap();
+        let model = get_available_models().into_iter().next().unwrap();
+        let path = dir.path().join(&model.gguf_file);
+        fs::write(&path, b"partial").await.unwrap();
+        manager.active_downloads.write().await.insert(model.name.clone());
+        assert!(manager.delete_model(&model.name).await.is_err());
+        assert!(path.exists());
+        manager.active_downloads.write().await.remove(&model.name);
+        manager.delete_model(&model.name).await.unwrap();
+        assert!(!path.exists());
     }
 }

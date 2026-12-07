@@ -192,8 +192,12 @@ pub async fn builtin_ai_download_model<R: Runtime>(
             let error_msg = e.to_string();
 
             // Check if this is a cancellation error (marked with "CANCELLED:" prefix)
-            // Don't emit error event for cancellations - cancel command already emits cancelled event
-            if !error_msg.starts_with("CANCELLED:") {
+            if error_msg.starts_with("CANCELLED:") {
+                let _ = app.emit("builtin-ai-download-progress", serde_json::json!({
+                    "model": model_name, "progress": 0, "downloaded_mb": 0.0,
+                    "total_mb": 0.0, "speed_mbps": 0.0, "status": "cancelled"
+                }));
+            } else {
                 // Emit error via progress event for frontend to display (only for real errors)
                 let _ = app.emit(
                     "builtin-ai-download-progress",
@@ -216,7 +220,7 @@ pub async fn builtin_ai_download_model<R: Runtime>(
 /// Cancel an ongoing model download
 #[tauri::command]
 pub async fn builtin_ai_cancel_download<R: Runtime>(
-    app: AppHandle<R>,
+    _app: AppHandle<R>,
     state: State<'_, ModelManagerState>,
     model_name: String,
 ) -> Result<(), String> {
@@ -233,14 +237,6 @@ pub async fn builtin_ai_cancel_download<R: Runtime>(
         .await
         .map_err(|e| e.to_string())?;
 
-    let _ = app.emit(
-        "builtin-ai-download-progress",
-        serde_json::json!({
-            "model": model_name,
-            "progress": 0,
-            "status": "cancelled"
-        }),
-    );
 
     Ok(())
 }

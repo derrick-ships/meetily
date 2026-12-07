@@ -574,9 +574,12 @@ impl ParakeetEngine {
 
         log::info!("Parakeet model '{}' has status: {:?}", model_name, model_info.status);
 
-        // Allow deletion of corrupted or available models
+        let active = self.active_downloads.lock().await;
+        if active.downloads.contains_key(model_name) {
+            return Err(anyhow!("Cannot delete Parakeet model while downloading"));
+        }
         match &model_info.status {
-            ModelStatus::Corrupted { .. } | ModelStatus::Available => {
+            ModelStatus::Missing | ModelStatus::Corrupted { .. } | ModelStatus::Available | ModelStatus::Error(_) => {
                 // Delete the entire model directory
                 if model_info.path.exists() {
                     fs::remove_dir_all(&model_info.path).await
@@ -1230,6 +1233,15 @@ mod tests {
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tokio::net::TcpListener;
     use tokio::sync::oneshot;
+    #[tokio::test]
+    async fn delete_missing_model_removes_partial_directory() {
+        let (_temp, engine, path) = test_engine().await;
+        tokio::fs::create_dir_all(&path).await.unwrap();
+        tokio::fs::write(path.join("partial.onnx"), b"partial").await.unwrap();
+        engine.delete_model(TEST_MODEL_NAME).await.unwrap();
+        assert!(!path.exists());
+    }
+
     const TEST_MODEL_NAME: &str = "parakeet-test";
     const SMALL_ARTIFACTS: &[ArtifactSpec] = &[
         ArtifactSpec { filename: "encoder.bin", exact_bytes: 4 },

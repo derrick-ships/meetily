@@ -3,8 +3,10 @@
 import React, { createContext, useContext, useState, useEffect, useRef, useCallback } from 'react';
 import { invoke } from '@tauri-apps/api/core';
 import { listen } from '@tauri-apps/api/event';
-import type { PermissionStatus, OnboardingPermissions } from '@/types/onboarding';
+import type { PermissionStatus, OnboardingPermissions, OnboardingSetupMode } from '@/types/onboarding';
 import { resolveOnboardingSummaryModelStatus } from '@/lib/onboarding-summary-model';
+import { resolveReloadOnboardingStep } from '@/lib/onboarding-utils';
+import { cancelAndRemovePartial, cleanupWarning } from '@/lib/download-cleanup';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
@@ -12,6 +14,7 @@ const PARAKEET_MODEL = 'parakeet-tdt-0.6b-v3-int8';
 interface OnboardingStatus {
   version: string;
   completed: boolean;
+  setup_mode?: OnboardingSetupMode;
   current_step: number;
   model_status: {
     parakeet: string;
@@ -37,6 +40,10 @@ interface ParakeetProgressInfo {
 
 interface OnboardingContextType {
   currentStep: number;
+  setupMode: OnboardingSetupMode;
+  setSetupMode: (mode: OnboardingSetupMode) => void;
+  ensureDatabaseReady: () => Promise<boolean>;
+  cancelAndDeleteLocalDownloads: () => Promise<{ hadPartialFailure: boolean; warningMessage?: string }>;
   parakeetDownloaded: boolean;
   parakeetProgress: number;
   parakeetProgressInfo: ParakeetProgressInfo;
@@ -57,11 +64,12 @@ interface OnboardingContextType {
   // Setters
   setParakeetDownloaded: (value: boolean) => void;
   setSummaryModelDownloaded: (value: boolean) => void;
+  setSummaryDownloadCancelled: (value: boolean) => void;
   setSelectedSummaryModel: (value: string) => void;
   setDatabaseExists: (value: boolean) => void;
   setPermissionStatus: (permission: keyof OnboardingPermissions, status: PermissionStatus) => void;
   setPermissionsSkipped: (skipped: boolean) => void;
-  completeOnboarding: () => Promise<void>;
+  completeOnboarding: (options?: { mode?: OnboardingSetupMode }) => Promise<void>;
   startBackgroundDownloads: (options: StartBackgroundDownloadsOptions) => Promise<void>;
   retryParakeetDownload: () => Promise<void>;
 }
@@ -76,6 +84,8 @@ const OnboardingContext = createContext<OnboardingContextType | undefined>(undef
 
 export function OnboardingProvider({ children }: { children: React.ReactNode }) {
   const [currentStep, setCurrentStep] = useState(1);
+  const [setupMode, setSetupMode] = useState<OnboardingSetupMode>('local');
+  const [summaryCancelled, setSummaryCancelled] = useState(false);
   const [completed, setCompleted] = useState(false);
   const [parakeetDownloaded, setParakeetDownloaded] = useState(false);
   const [parakeetProgress, setParakeetProgress] = useState(0);
@@ -106,6 +116,9 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   });
   const [permissionsSkipped, setPermissionsSkipped] = useState(false);
 
+  const localDownloadSessionRef = useRef(0);
+  const summaryCancelledRef = useRef(false);
+  const pendingStartsRef = useRef(new Set<Promise<unknown>>());
   const saveTimeoutRef = useRef<NodeJS.Timeout>();
 
   const initializeSummaryModelSelection = async (preferredModel = selectedSummaryModel) => {
@@ -150,28 +163,62 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
   // Load status on mount and initialize database
   useEffect(() => {
     loadOnboardingStatus();
-    checkDatabaseStatus();
-    initializeDatabaseInBackground();
+    void ensureDatabaseReady();
   }, []);
 
-  // Initialize database silently in background (moved from SetupOverviewStep)
-  const initializeDatabaseInBackground = async () => {
-    try {
-      console.log('[OnboardingContext] Starting background database initialization');
-      const isFirstLaunch = await invoke<boolean>('check_first_launch');
-
-      if (!isFirstLaunch) {
-        console.log('[OnboardingContext] Database exists, skipping initialization');
+  const databaseInitRef = useRef<Promise<boolean> | null>(null);
+  const ensureDatabaseReady = (): Promise<boolean> => {
+    if (databaseInitRef.current) return databaseInitRef.current;
+    const promise = (async () => {
+      try {
+        const isFirstLaunch = await invoke<boolean>('check_first_launch');
+        if (isFirstLaunch) await performAutoDetection();
         setDatabaseExists(true);
-        return;
+        return true;
+      } catch (error) {
+        console.error('[OnboardingContext] Database initialization failed:', error);
+        return false;
       }
+    })();
+    databaseInitRef.current = promise;
+    void promise.then(ok => { if (!ok && databaseInitRef.current === promise) databaseInitRef.current = null; });
+    return promise;
+  };
 
-      // First launch - attempt auto-detection and import
-      await performAutoDetection();
-    } catch (error) {
-      console.error('[OnboardingContext] Database initialization failed:', error);
-      // Don't throw - database init failure shouldn't block onboarding
+  const cancelAndDeleteLocalDownloads = async () => {
+    localDownloadSessionRef.current++;
+    const starts = [...pendingStartsRef.current];
+    summaryCancelledRef.current = true;
+    setSummaryCancelled(true);
+    const summary = selectedSummaryModel || recommendedSummaryModel || await invoke<string>('builtin_ai_get_recommended_model').catch(() => '');
+    let failed = false;
+    const clean = async (kind: 'parakeet' | 'summary', modelName: string, alreadyReady: boolean) => {
+      if (!modelName || alreadyReady) return;
+      try {
+        if (kind === 'parakeet') {
+          await invoke('parakeet_init');
+          const models = await invoke<{ name: string; status: unknown }[]>('parakeet_get_available_models');
+          if (models.some(m => m.name === modelName && m.status === 'Available')) return;
+        } else if (await invoke<boolean>('builtin_ai_is_model_ready', { modelName, refresh: true })) return;
+        await cancelAndRemovePartial(kind, modelName);
+        if (kind === 'parakeet') setParakeetDownloaded(false);
+        else setSummaryModelDownloaded(false);
+      } catch (error) { console.warn('Download cleanup failed:', error); failed = true; }
+    };
+    await Promise.all([
+      clean('parakeet', PARAKEET_MODEL, parakeetDownloaded),
+      clean('summary', summary, summaryModelDownloaded),
+    ]);
+    // Only wait when a dispatch is in its registration window.
+    if (starts.length) {
+      await Promise.allSettled(starts);
+      await Promise.all([
+        clean('parakeet', PARAKEET_MODEL, parakeetDownloaded),
+        clean('summary', summary, summaryModelDownloaded),
+      ]);
     }
+    setIsBackgroundDownloading(false);
+    return { hadPartialFailure: failed, ...(failed ? { warningMessage: cleanupWarning } : {}) };
   };
 
   const performAutoDetection = async () => {
@@ -231,7 +278,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     return () => {
       if (saveTimeoutRef.current) clearTimeout(saveTimeoutRef.current);
     };
-  }, [currentStep, parakeetDownloaded, summaryModelDownloaded, completed]);
+  }, [currentStep, parakeetDownloaded, summaryModelDownloaded, completed, setupMode]);
 
   // Listen to Parakeet download progress
   useEffect(() => {
@@ -309,6 +356,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       (event) => {
         const { model, progress, downloaded_mb, total_mb, speed_mbps, status } = event.payload;
         if (selectedSummaryModel && model === selectedSummaryModel) {
+          if (summaryCancelledRef.current && status === 'downloading') return;
           setSummaryModelProgress(progress);
           setSummaryModelProgressInfo({
             percent: progress,
@@ -316,7 +364,8 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
             totalMb: total_mb ?? 0,
             speedMbps: speed_mbps ?? 0,
           });
-          if (status === 'completed' || progress >= 100) {
+          if (status === 'cancelled') { summaryCancelledRef.current = true; setSummaryCancelled(true); }
+          if (status === 'completed') {
             setSummaryModelDownloaded(true);
           }
         }
@@ -328,23 +377,17 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     };
   }, [selectedSummaryModel]);
 
-  const checkDatabaseStatus = async () => {
-    try {
-      const isFirstLaunch = await invoke<boolean>('check_first_launch');
-      setDatabaseExists(!isFirstLaunch);
-      console.log('[OnboardingContext] Database exists:', !isFirstLaunch);
-    } catch (error) {
-      console.error('[OnboardingContext] Failed to check database status:', error);
-      setDatabaseExists(false);
-    }
-  };
-
   const loadOnboardingStatus = async () => {
     try {
       const status = await invoke<OnboardingStatus | null>('get_onboarding_status');
       if (status) {
         console.log('[OnboardingContext] Loaded saved status:', status);
 
+        setSetupMode(status.setup_mode ?? 'local');
+        if (!status.completed && status.setup_mode === 'cloud') {
+          setCurrentStep(status.current_step);
+          return;
+        }
         if (status.completed) {
           setCurrentStep(status.current_step);
           setCompleted(true);
@@ -360,7 +403,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         // Don't trust saved status - verify actual model status on disk
         const verifiedStatus = await verifyModelStatus(status);
 
-        setCurrentStep(verifiedStatus.currentStep);
+        setCurrentStep(resolveReloadOnboardingStep(status, verifiedStatus.parakeetDownloaded, verifiedStatus.summaryModelDownloaded));
         setCompleted(verifiedStatus.completed);
         setParakeetDownloaded(verifiedStatus.parakeetDownloaded);
         setSummaryModelDownloaded(verifiedStatus.summaryModelDownloaded);
@@ -454,6 +497,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         status: {
           version: '1.0',
           completed: completed,
+          setup_mode: setupMode,
           current_step: currentStep,
           model_status: {
             parakeet: parakeetDownloaded ? 'downloaded' : 'not_downloaded',
@@ -468,7 +512,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     }
   };
 
-  const completeOnboarding = async () => {
+  const completeOnboarding = async (options?: { mode?: OnboardingSetupMode }) => {
     try {
       // Set completion flag to prevent race conditions with auto-save
       isCompletingRef.current = true;
@@ -479,6 +523,15 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         saveTimeoutRef.current = undefined;
       }
 
+      if (!await ensureDatabaseReady()) throw new Error('Database initialization failed');
+      const mode = options?.mode ?? setupMode;
+      if (mode === 'cloud') {
+        await invoke('complete_onboarding', { model: null, setupMode: 'cloud' });
+        setSetupMode('cloud');
+        setCompleted(true);
+        isCompletingRef.current = false;
+        return;
+      }
       let modelToSave = selectedSummaryModel;
       if (!modelToSave) {
         modelToSave = await invoke<string>('builtin_ai_get_recommended_model');
@@ -490,13 +543,14 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         refresh: true,
       });
       setSummaryModelDownloaded(selectedModelReady);
-      if (!selectedModelReady) {
+      if (!selectedModelReady && !summaryCancelled) {
         requestSummaryModelDownload(modelToSave);
       }
 
       // Onboarding always uses builtin-ai with selected model
       await invoke('complete_onboarding', {
         model: modelToSave,
+        setupMode: 'local',
       });
       setCompleted(true);
       console.log('[OnboardingContext] Onboarding completed with model:', modelToSave);
@@ -522,6 +576,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
       summaryModel,
     });
 
+    const session = localDownloadSessionRef.current;
     try {
       const shouldStartParakeet = includeParakeet && !parakeetDownloaded;
       const shouldStartSummary = includeSummary && !summaryModelDownloaded && !!summaryModel;
@@ -535,17 +590,22 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
 
       setIsBackgroundDownloading(true);
 
-      // Start Parakeet download first (speech recognition - always required)
-      if (shouldStartParakeet) {
-        console.log('[OnboardingContext] Starting Parakeet download');
-        invoke('parakeet_download_model', { modelName: PARAKEET_MODEL })
-          .catch(err => console.error('[OnboardingContext] Parakeet download failed:', err));
-      }
-
-      // Start selected Summary Model download immediately so completion cannot race the request.
-      if (shouldStartSummary && summaryModel) {
-        requestSummaryModelDownload(summaryModel);
-      }
+      const dispatch = (command: string, modelName: string) => {
+        if (session !== localDownloadSessionRef.current) return;
+        // Track registration, not the potentially long-running download.
+        const registration = new Promise<void>(resolve => setTimeout(resolve, 100));
+        pendingStartsRef.current.add(registration);
+        void registration.then(() => pendingStartsRef.current.delete(registration));
+        void invoke(command, { modelName }).catch(err => console.error('[OnboardingContext] Download failed:', err));
+        if (session !== localDownloadSessionRef.current) {
+          void registration.then(() => invoke(
+            command === 'parakeet_download_model' ? 'parakeet_cancel_download' : 'builtin_ai_cancel_download',
+            { modelName },
+          )).catch(err => console.warn('[OnboardingContext] Follow-up cancel failed:', err));
+        }
+      };
+      if (shouldStartParakeet) dispatch('parakeet_download_model', PARAKEET_MODEL);
+      if (shouldStartSummary && summaryModel) dispatch('builtin_ai_download_model', summaryModel);
     } catch (error) {
       console.error('[OnboardingContext] Failed to start background downloads:', error);
       setIsBackgroundDownloading(false);
@@ -612,6 +672,10 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
     <OnboardingContext.Provider
       value={{
         currentStep,
+        setupMode,
+        setSetupMode,
+        ensureDatabaseReady,
+        cancelAndDeleteLocalDownloads,
         parakeetDownloaded,
         parakeetProgress,
         parakeetProgressInfo,
@@ -629,6 +693,7 @@ export function OnboardingProvider({ children }: { children: React.ReactNode }) 
         goPrevious,
         setParakeetDownloaded,
         setSummaryModelDownloaded,
+        setSummaryDownloadCancelled: (value) => { summaryCancelledRef.current = value; setSummaryCancelled(value); },
         setSelectedSummaryModel,
         setDatabaseExists,
         setPermissionStatus,

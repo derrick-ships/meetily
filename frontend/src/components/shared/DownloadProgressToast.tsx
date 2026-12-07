@@ -6,6 +6,7 @@ import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { X, Download, Check, Loader2, ArrowBigDownDash } from 'lucide-react';
 import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
+import { cancelAndRemovePartial, cleanupWarning } from '@/lib/download-cleanup';
 import type { ParakeetDownloadProgressEvent } from '@/lib/parakeet';
 
 interface DownloadProgress {
@@ -24,18 +25,11 @@ interface DownloadProgress {
 // Cancel a download and remove its partial file so it stops using disk space.
 async function cancelAndRemove(download: DownloadProgress) {
   try {
-    if (download.kind === 'builtin') {
-      await invoke('builtin_ai_cancel_download', { modelName: download.modelName });
-      // Partial summary-model downloads are kept for resume; delete to free the space.
-      await new Promise((r) => setTimeout(r, 400));
-      await invoke('builtin_ai_delete_model', { modelName: download.modelName });
-    } else if (download.kind === 'parakeet') {
-      await invoke('parakeet_cancel_download', { modelName: download.modelName });
-    }
+    if (download.kind) await cancelAndRemovePartial(download.kind === 'builtin' ? 'summary' : 'parakeet', download.modelName);
     toast.success('Download cancelled and partial file removed');
   } catch (err) {
     console.error('Failed to cancel download:', err);
-    toast.error(`Could not cancel download: ${err}`);
+    toast.warning(cleanupWarning);
   }
 }
 
