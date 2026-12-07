@@ -39,6 +39,10 @@ jobs:
         working-directory: frontend/src-tauri
         run: cargo test --lib integrations -- --nocapture
 
+      - name: cargo test (openrouter transcription)
+        working-directory: frontend/src-tauri
+        run: cargo test --lib openrouter_provider -- --nocapture
+
   frontend:
     name: Frontend typecheck
     runs-on: ubuntu-latest

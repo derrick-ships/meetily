@@ -135,6 +135,13 @@ pub async fn validate_transcription_model_ready<R: Runtime>(app: &AppHandle<R>) 
                 }
             }
         }
+        "openrouter" => {
+            if config.api_key.as_deref().map(|k| k.trim().is_empty()).unwrap_or(true) {
+                return Err("OpenRouter transcription needs an API key. Add it in Settings → Transcription.".to_string());
+            }
+            info!("✅ OpenRouter cloud transcription configured (model: {})", config.model);
+            Ok(())
+        }
         other => {
             warn!("❌ Unsupported transcription provider for local recording: {}", other);
             Err(format!(
@@ -211,6 +218,16 @@ pub async fn get_or_init_transcription_engine<R: Runtime>(
                     Err("Parakeet engine not initialized. This should not happen after validation.".to_string())
                 }
             }
+        }
+        "openrouter" => {
+            let api_key = config
+                .api_key
+                .filter(|k| !k.trim().is_empty())
+                .ok_or("OpenRouter transcription needs an API key. Add it in Settings → Transcription.")?;
+            info!("☁️ Using OpenRouter cloud transcription (model: {})", config.model);
+            Ok(TranscriptionEngine::Provider(Arc::new(
+                super::openrouter_provider::OpenRouterProvider::new(api_key, config.model),
+            )))
         }
         "localWhisper" | _ => {
             info!("🎤 Initializing Whisper transcription engine");

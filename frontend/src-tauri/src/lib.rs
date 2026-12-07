@@ -731,6 +731,7 @@ pub fn run() {
             }
         })
         .invoke_handler(tauri::generate_handler![
+            audio::transcription::openrouter_provider::openrouter_transcription_test,
             integrations::commands::webhook_get_settings,
             integrations::commands::webhook_save_settings,
             integrations::commands::webhook_send_test,

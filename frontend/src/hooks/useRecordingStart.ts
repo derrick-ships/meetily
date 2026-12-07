@@ -82,6 +82,8 @@ export function useRecordingStart(
   const checkTranscriptionModelReady = useCallback(async (): Promise<boolean> => {
     try {
       const provider = await getTranscriptionProvider();
+      // Cloud transcription has no local model; Rust validates the API key before capture.
+      if (provider === 'openrouter') return true;
       const commands = getProviderCommands(provider);
 
       if (commands) {

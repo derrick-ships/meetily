@@ -2,6 +2,7 @@
 
 import React, { useEffect, useState, useCallback } from 'react';
 import { listen } from '@tauri-apps/api/event';
+import { invoke } from '@tauri-apps/api/core';
 import { toast } from 'sonner';
 import { X, Download, Check, Loader2, ArrowBigDownDash } from 'lucide-react';
 import { getDownloadTotalMb } from '@/lib/onboarding-summary-model';
@@ -17,6 +18,25 @@ interface DownloadProgress {
   status: 'downloading' | 'completed' | 'error' | 'cancelled';
   unitLabel?: string;
   error?: string;
+  kind?: 'parakeet' | 'builtin';
+}
+
+// Cancel a download and remove its partial file so it stops using disk space.
+async function cancelAndRemove(download: DownloadProgress) {
+  try {
+    if (download.kind === 'builtin') {
+      await invoke('builtin_ai_cancel_download', { modelName: download.modelName });
+      // Partial summary-model downloads are kept for resume; delete to free the space.
+      await new Promise((r) => setTimeout(r, 400));
+      await invoke('builtin_ai_delete_model', { modelName: download.modelName });
+    } else if (download.kind === 'parakeet') {
+      await invoke('parakeet_cancel_download', { modelName: download.modelName });
+    }
+    toast.success('Download cancelled and partial file removed');
+  } catch (err) {
+    console.error('Failed to cancel download:', err);
+    toast.error(`Could not cancel download: ${err}`);
+  }
 }
 
 // Categorize error messages for better user experience
@@ -102,6 +122,18 @@ function DownloadToastContent({
               />
             </div>
 
+            {download.kind && (
+              <button
+                type="button"
+                onClick={() => {
+                  onDismiss?.();
+                  void cancelAndRemove(download);
+                }}
+                className="float-right ml-2 text-xs font-medium text-red-600 hover:text-red-700"
+              >
+                Cancel &amp; delete
+              </button>
+            )}
             {/* Progress text */}
             <div className="flex items-center justify-between text-xs text-gray-500">
               <span>
@@ -229,6 +261,7 @@ export function useDownloadProgressToast() {
         const downloadData: DownloadProgress = {
           modelName,
           displayName: 'Transcription Model (Parakeet)',
+          kind: 'parakeet',
           progress,
           downloadedMb: downloaded_mb ?? 0,
           totalMb: total_mb ?? 670,
@@ -309,6 +342,7 @@ export function useDownloadProgressToast() {
       const downloadData: DownloadProgress = {
         modelName: model,
         displayName: `Summary Model (${model})`,
+        kind: 'builtin',
         progress: progress ?? 0,
         downloadedMb: downloaded_mb ?? 0,
         totalMb: getDownloadTotalMb(total_mb, model),

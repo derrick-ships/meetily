@@ -184,6 +184,7 @@ impl SettingsRepository {
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
             "openai" => "openaiApiKey",
+            "openrouter" => "openRouterApiKey",
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -216,6 +217,7 @@ impl SettingsRepository {
             "elevenLabs" => "elevenLabsApiKey",
             "groq" => "groqApiKey",
             "openai" => "openaiApiKey",
+            "openrouter" => "openRouterApiKey",
             _ => {
                 return Err(sqlx::Error::Protocol(
                     format!("Invalid provider: {}", provider).into(),
@@ -227,7 +229,17 @@ impl SettingsRepository {
             "SELECT {} FROM transcript_settings WHERE id = '1' LIMIT 1",
             api_key_column
         );
-        let api_key = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        let api_key: Option<Option<String>> = sqlx::query_scalar(&query).fetch_optional(pool).await?;
+        let api_key = api_key.flatten().filter(|k| !k.trim().is_empty());
+        // OpenRouter: fall back to the summary OpenRouter key so one key serves both.
+        if api_key.is_none() && provider == "openrouter" {
+            let fallback: Option<Option<String>> = sqlx::query_scalar(
+                "SELECT openRouterApiKey FROM settings WHERE id = '1' LIMIT 1",
+            )
+            .fetch_optional(pool)
+            .await?;
+            return Ok(fallback.flatten().filter(|k| !k.trim().is_empty()));
+        }
         Ok(api_key)
     }
 
